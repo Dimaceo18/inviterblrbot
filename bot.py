@@ -4,23 +4,23 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.types import Message, CallbackQuery, ChatJoinRequest, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.filters import Command
 from aiogram.exceptions import TelegramAPIError
-from urllib.parse import urlparse
+from pathlib import Path
+from aiogram.types import LinkPreviewOptions
+from aiogram.enums import ParseMode
 
 logging.basicConfig(level=logging.INFO)
 BOT_TOKEN=os.environ['BOT_TOKEN']
 ADMIN_ID=int(os.environ['ADMIN_ID'])
 CHANNEL_ID=int(os.environ['CHANNEL_ID'])
-settings={'text':os.getenv('MESSAGE_TEXT','Для завершения подписки подайте заявку по новой ссылке.'),'url':os.getenv('TARGET_URL',''),'button':os.getenv('BUTTON_TEXT','Подать заявку повторно'),'enabled':'1'}
+MESSAGE_FILE=Path(__file__).with_name('message.html')
+settings={'text':MESSAGE_FILE.read_text(encoding='utf-8').strip(),'enabled':'1'}
 seen=OrderedDict()
 stats=Counter()
 def get(k): return settings[k]
 def put(k,v): settings[k]=v
-def valid_url(s):
-    p=urlparse(s); return p.scheme=='https' and p.netloc=='t.me' and bool(p.path.strip('/'))
-def keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=get('button'),url=get('url'))]])
+send_options={'parse_mode':ParseMode.HTML,'link_preview_options':LinkPreviewOptions(is_disabled=True)}
 def menu():
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=k)] for k,t in [('text','Изменить текст'),('url','Изменить ссылку'),('button','Изменить кнопку'),('preview','Предпросмотр'),('stats','Статистика'),('toggle','Включить / выключить')]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=t,callback_data=k)] for k,t in [('text','Изменить текст'),('preview','Предпросмотр'),('stats','Статистика'),('toggle','Включить / выключить')]])
 r=Router(); pending={}
 @r.chat_join_request()
 async def join(q:ChatJoinRequest,bot:Bot):
@@ -31,9 +31,9 @@ async def join(q:ChatJoinRequest,bot:Bot):
     if len(seen)>100000: seen.popitem(last=False)
     stats['received']+=1
     status='skipped'
-    if get('enabled')=='1' and valid_url(get('url')):
+    if get('enabled')=='1':
         try:
-            await bot.send_message(q.user_chat_id,get('text'),reply_markup=keyboard()); status='sent'
+            await bot.send_message(q.user_chat_id,get('text'),**send_options); status='sent'
         except TelegramAPIError:
             logging.exception('Message delivery failed'); status='failed'
     stats['received']-=1
@@ -44,17 +44,17 @@ async def admin(m:Message):
     if m.from_user.id!=ADMIN_ID or m.chat.type!='private': return
     pending.pop(ADMIN_ID,None)
     await m.answer('Панель управления. Рассылка: '+('включена' if get('enabled')=='1' else 'выключена'),reply_markup=menu())
-@r.callback_query(F.data.in_({'text','url','button','preview','stats','toggle'}))
+@r.callback_query(F.data.in_({'text','preview','stats','toggle'}))
 async def callback(c:CallbackQuery):
     if c.from_user.id!=ADMIN_ID or not isinstance(c.message, Message) or c.message.chat.type!='private': return await c.answer('Нет доступа',show_alert=True)
     await c.answer(); k=c.data
-    if k in ('text','url','button'):
-        pending[ADMIN_ID]=k; await c.message.answer('Отправьте новое значение. /admin — отмена.'); return
+    if k=='text':
+        pending[ADMIN_ID]=k; await c.message.answer('Отправьте текст с HTML-тегами. /admin — отмена.'); return
     if k=='toggle':
         put('enabled','0' if get('enabled')=='1' else '1'); await c.message.answer('Рассылка: '+('включена' if get('enabled')=='1' else 'выключена'),reply_markup=menu())
     elif k=='preview':
-        if valid_url(get('url')): await c.message.answer(get('text'),reply_markup=keyboard())
-        else: await c.message.answer('Сначала задайте ссылку.')
+        try: await c.message.answer(get('text'),**send_options)
+        except TelegramAPIError: await c.message.answer('Ошибка HTML-разметки.')
     elif k=='stats':
         rows=stats.copy()
         await c.message.answer(f"Статистика с запуска\nВсего заявок: {sum(rows.values())}\nОтправлено: {rows.get('sent',0)}\nОшибки: {rows.get('failed',0)}\nПропущено: {rows.get('skipped',0)}\nНе завершено: {rows.get('received',0)}",reply_markup=menu())
@@ -62,11 +62,13 @@ async def callback(c:CallbackQuery):
 async def edit(m:Message):
     if m.from_user.id!=ADMIN_ID or m.chat.type!='private' or ADMIN_ID not in pending: return
     k=pending[ADMIN_ID]; v=m.text.strip()
-    if not v or (k=='url' and not valid_url(v)) or (k=='button' and len(v)>64) or (k=='text' and len(v)>4096):
+    if not v or len(v)>16000:
         return await m.answer('Некорректное значение. Попробуйте ещё раз.')
+    try: await m.answer(v,**send_options)
+    except TelegramAPIError: return await m.answer('Ошибка HTML-разметки или длины сообщения. Исправьте текст.')
     put(k,v); pending.pop(ADMIN_ID); await m.answer('Изменено до следующего перезапуска.',reply_markup=menu())
 async def main():
-    if not valid_url(get('url')): raise ValueError('TARGET_URL must be a valid https://t.me/ link')
+    if not get('text'): raise ValueError('message.html is empty')
     bot=Bot(BOT_TOKEN); dp=Dispatcher(); dp.include_router(r)
     try:
         await bot.delete_webhook(drop_pending_updates=False)
