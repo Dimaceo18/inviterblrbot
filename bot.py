@@ -24,9 +24,14 @@ def menu():
 r=Router(); pending={}
 @r.chat_join_request()
 async def join(q:ChatJoinRequest,bot:Bot):
-    if q.chat.id!=CHANNEL_ID: return
+    logging.info("Join request received: channel=%s expected=%s", q.chat.id, CHANNEL_ID)
+    if q.chat.id!=CHANNEL_ID:
+        logging.warning("Join request ignored: channel mismatch")
+        return
     key=(q.from_user.id,int(q.date.timestamp()))
-    if key in seen: return
+    if key in seen:
+        logging.info("Duplicate join request ignored")
+        return
     seen[key]=True
     if len(seen)>100000: seen.popitem(last=False)
     stats['received']+=1
@@ -36,9 +41,22 @@ async def join(q:ChatJoinRequest,bot:Bot):
             await bot.send_message(q.user_chat_id,get('text'),**send_options); status='sent'
         except TelegramAPIError:
             logging.exception('Message delivery failed'); status='failed'
+    logging.info('Join result: %s; request left pending', status)
     stats['received']-=1
     stats[status]+=1
     logging.info('Join request: %s', status)
+@r.message(Command('diagnostics'))
+async def diagnostics(m:Message,bot:Bot):
+    if m.from_user.id!=ADMIN_ID or m.chat.type!='private': return
+    try:
+        chat=await bot.get_chat(CHANNEL_ID)
+        me=await bot.get_me()
+        member=await bot.get_chat_member(CHANNEL_ID,me.id)
+        await m.answer(f"Канал: {chat.title}\nID: {chat.id}\nСтатус: {member.status}\nПраво приглашать: {getattr(member,'can_invite_users',False)}\nРассылка: {get('enabled')}\nHTML: {MESSAGE_FILE.exists()}\nСтатистика: {dict(stats)}")
+    except TelegramAPIError as e:
+        logging.exception('Diagnostics failed')
+        await m.answer(f'Ошибка проверки канала: {e}')
+
 @r.message(Command('admin'))
 async def admin(m:Message):
     if m.from_user.id!=ADMIN_ID or m.chat.type!='private': return
@@ -73,6 +91,7 @@ async def main():
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         logging.info('Background Worker started: channel=%s', CHANNEL_ID)
+        logging.info("Allowed updates: %s", dp.resolve_used_update_types())
         await dp.start_polling(bot,allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
